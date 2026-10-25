@@ -2,7 +2,9 @@ name: 刷课
  
 on: 
   push:
-    branches: [ main, feat/ai-answer ]
+    branches: [ main, feat/ai-answer, feat/video-concurrency-12 ]
+  # 手动触发: 仓库 Actions 页面选择 "刷课" -> Run workflow
+  workflow_dispatch:
   #是否开始每天8点定时刷课，若要开启请把下面两行注释去掉
   #schedule:
   #  - cron: "0 8 * * *" 
