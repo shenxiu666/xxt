@@ -149,6 +149,32 @@ class RateLimiter:
         time.sleep(call_wait)
 
 
+class _BarSlotManager:
+    """为并发播放的视频分配独立的终端行, 避免多条 tqdm 进度条互相覆盖。
+
+    并发数超过槽位数量时不返回位置(None), 调用方退回只打日志。
+    """
+
+    def __init__(self, size: int = 32):
+        self._free = list(range(1, size + 1))
+        self._lock = threading.Lock()
+
+    def acquire(self) -> Optional[int]:
+        with self._lock:
+            return self._free.pop(0) if self._free else None
+
+    def release(self, position: Optional[int]) -> None:
+        if position is None:
+            return
+        with self._lock:
+            if position not in self._free:
+                self._free.append(position)
+                self._free.sort()
+
+
+VIDEO_BAR_SLOTS = _BarSlotManager(32)
+
+
 class StudyResult(Enum):
     SUCCESS = 0
     FORBIDDEN = 1  # 403
@@ -178,6 +204,9 @@ class ActivityType(IntEnum):
 
 
 class Chaoxing:
+    # 全局同时播放的视频数上限, 所有课程/章节/任务点共享
+    DEFAULT_VIDEO_CONCURRENCY = 12
+
     def __init__(self, account: Account = None, tiku: Tiku = None, **kwargs):
         self.account = account
         self.cipher = AESCipher()
@@ -186,6 +215,11 @@ class Chaoxing:
         self.rollback_times = 0
         self.rate_limiter = RateLimiter(0.5)  # 其他接口速率限制比较松
         self.video_log_limiter = RateLimiter(2)  # 上报进度极其容易卡验证码，限制2s一次
+        try:
+            self.video_concurrency = max(1, int(kwargs.get("video_concurrency", self.DEFAULT_VIDEO_CONCURRENCY)))
+        except (TypeError, ValueError):
+            self.video_concurrency = self.DEFAULT_VIDEO_CONCURRENCY
+        self.video_semaphore = threading.BoundedSemaphore(self.video_concurrency)
 
     def login(self, login_with_cookies=False):
         if login_with_cookies:
@@ -597,6 +631,13 @@ class Chaoxing:
 
     def study_video(self, _course, _job, _job_info, _speed: float = 1.0,
                     _type: Literal["Video", "Audio"] = "Video") -> StudyResult:
+        # 全局信号量限制同时播放的视频数, 避免"章节并发 × 单章任务点数"把并发放大,
+        # 从而降低触发 403/验证码的概率。没有这个上限时 12 个章节可能同时跑几十个视频。
+        with self.video_semaphore:
+            return self._study_video(_course, _job, _job_info, _speed, _type)
+
+    def _study_video(self, _course, _job, _job_info, _speed: float = 1.0,
+                     _type: Literal["Video", "Audio"] = "Video") -> StudyResult:
         _session = SessionManager.get_session()
 
         headers = gc.VIDEO_HEADERS if _type == "Video" else gc.AUDIO_HEADERS
@@ -623,64 +664,77 @@ class Chaoxing:
 
         logger.info(f"开始任务: {_job['name']}, 总时长: {duration}s, 已进行: {play_time}s")
 
-        pbar = tqdm(total=duration, initial=play_time, desc=_job["name"],
-                    unit_scale=True, bar_format='{l_bar}{bar}| {n_fmt}/{total_fmt}')
+        pbar = None
+        _bar_position = VIDEO_BAR_SLOTS.acquire()
+        if _bar_position is not None:
+            pbar = tqdm(total=duration, initial=play_time, desc=_job["name"],
+                        unit_scale=True, position=_bar_position, leave=False,
+                        dynamic_ncols=True,
+                        bar_format='{l_bar}{bar}| {n_fmt}/{total_fmt}')
 
-        forbidden_retry = 0
-        max_forbidden_retry = 2
+        try:
+            forbidden_retry = 0
+            max_forbidden_retry = 2
 
-        passed, state = self.video_progress_log(_session, _course, _job, _job_info, _dtoken, duration, duration,
-                                                _type, headers=headers, _isdrag=4)
-        if passed:
-            logger.info("任务瞬间完成: {}", _job['name'])
+            passed, state = self.video_progress_log(_session, _course, _job, _job_info, _dtoken, duration, duration,
+                                                    _type, headers=headers, _isdrag=4)
+            if passed:
+                logger.info("任务瞬间完成: {}", _job['name'])
+                return StudyResult.SUCCESS
+
+            while not passed:
+                # Sometimes the last request needs to be sent several times to complete the task
+                if play_time - last_log_time >= wait_time or play_time == duration:
+
+                    passed, state = self.video_progress_log(_session, _course, _job, _job_info, _dtoken, duration,
+                                                            int(play_time), _type, headers=headers)
+
+                    if state == 403:
+                        if forbidden_retry >= max_forbidden_retry:
+                            logger.warning("403重试失败, 跳过当前任务")
+                            return StudyResult.FORBIDDEN
+                        forbidden_retry += 1
+                        logger.warning(
+                            "出现403报错, 正在尝试刷新会话状态 (第{}次)",
+                            forbidden_retry,
+                        )
+                        time.sleep(random.uniform(2, 4))
+                        refreshed_meta = self._recover_after_forbidden(_session, _job, _type)
+                        if refreshed_meta:
+                            # FIXME: if those keys aren't present, it should be considered an error rather than falling back
+                            _dtoken = refreshed_meta.get("dtoken", _dtoken)
+                            _duration = refreshed_meta.get("duration", duration)
+                            play_time = refreshed_meta.get("playTime", play_time)
+
+                            logger.debug("Refreshed token: {}, duration: {}, play time: {}", _dtoken, _duration, play_time)
+                            continue
+
+                    elif not passed and state != 200:
+                        return StudyResult.ERROR
+
+                    wait_time = int(random.uniform(30, 90))
+                    last_log_time = play_time
+
+                    if pbar is None:
+                        logger.info("{} 进度 {}/{}s", _job["name"], int(play_time), duration)
+                    logger.trace("Progress logged")
+
+                # Uploading the progress takes time, we assume that the video is still playing in the background, this manually calculates the time elapsed
+                dt = (time.time() - last_iter) * _speed
+                last_iter = time.time()
+                play_time = min(duration, play_time + dt)
+
+                if pbar is not None:
+                    pbar.n = int(play_time)
+                    pbar.refresh()
+                time.sleep(gc.THRESHOLD)
+
+            logger.info("任务完成: {}", _job['name'])
             return StudyResult.SUCCESS
-
-        while not passed:
-            # Sometimes the last request needs to be sent several times to complete the task
-            if play_time - last_log_time >= wait_time or play_time == duration:
-
-                passed, state = self.video_progress_log(_session, _course, _job, _job_info, _dtoken, duration,
-                                                        int(play_time), _type, headers=headers)
-
-                if state == 403:
-                    if forbidden_retry >= max_forbidden_retry:
-                        logger.warning("403重试失败, 跳过当前任务")
-                        return StudyResult.FORBIDDEN
-                    forbidden_retry += 1
-                    logger.warning(
-                        "出现403报错, 正在尝试刷新会话状态 (第{}次)",
-                        forbidden_retry,
-                    )
-                    time.sleep(random.uniform(2, 4))
-                    refreshed_meta = self._recover_after_forbidden(_session, _job, _type)
-                    if refreshed_meta:
-                        # FIXME: if those keys aren't present, it should be considered an error rather than falling back
-                        _dtoken = refreshed_meta.get("dtoken", _dtoken)
-                        _duration = refreshed_meta.get("duration", duration)
-                        play_time = refreshed_meta.get("playTime", play_time)
-
-                        logger.debug("Refreshed token: {}, duration: {}, play time: {}", _dtoken, _duration, play_time)
-                        continue
-
-                elif not passed and state != 200:
-                    return StudyResult.ERROR
-
-                wait_time = int(random.uniform(30, 90))
-                last_log_time = play_time
-
-                logger.trace("Progress logged")
-
-            # Uploading the progress takes time, we assume that the video is still playing in the background, this manually calculates the time elapsed
-            dt = (time.time() - last_iter) * _speed
-            last_iter = time.time()
-            play_time = min(duration, play_time + dt)
-
-            pbar.n = int(play_time)
-            pbar.refresh()
-            time.sleep(gc.THRESHOLD)
-
-        logger.info("任务完成: {}", _job['name'])
-        return StudyResult.SUCCESS
+        finally:
+            if pbar is not None:
+                pbar.close()
+            VIDEO_BAR_SLOTS.release(_bar_position)
 
     def study_document(self, _course, _job) -> StudyResult:
         """

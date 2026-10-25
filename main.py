@@ -8,7 +8,7 @@ import time
 import traceback
 from concurrent.futures.thread import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from queue import PriorityQueue
+from queue import Empty, PriorityQueue
 from threading import RLock
 from typing import Any
 
@@ -68,7 +68,11 @@ def parse_args():
         "-s", "--speed", type=float, default=1.0, help="视频播放倍速 (默认1, 最大2)"
     )
     parser.add_argument(
-        "-j", "--jobs", type=int, default=4, help="同时进行的章节数 (默认4, 如果一个章节有多个任务点，不会限制同时处理任务点的数量)"
+        "-j", "--jobs", type=int, default=12, help="同时进行的章节数 (默认12, 如果一个章节有多个任务点，不会限制同时处理任务点的数量)"
+    )
+    parser.add_argument(
+        "--video-jobs", type=int, default=12,
+        help="全局同时播放的视频数上限 (默认12, 所有课程/章节/任务点共享, 用于防止并发放大触发403)"
     )
 
     parser.add_argument(
@@ -114,6 +118,8 @@ def load_config_from_file(config_path):
             common_config["speed"] = float(common_config["speed"])
         if "jobs" in common_config:
             common_config["jobs"] = int(common_config["jobs"])
+        if "video_jobs" in common_config:
+            common_config["video_jobs"] = int(common_config["video_jobs"])
         # 处理notopen_action，设置默认值为retry
         if "notopen_action" not in common_config:
             common_config["notopen_action"] = "retry"
@@ -150,6 +156,7 @@ def build_config_from_args(args):
         "course_list": [item.strip() for item in args.list.split(",") if item.strip()] if args.list else None,
         "speed": args.speed if args.speed else 1.0,
         "jobs": args.jobs,
+        "video_jobs": args.video_jobs,
         "notopen_action": args.notopen_action if args.notopen_action else "retry",
         "verbose": args.verbose,
     }
@@ -210,7 +217,12 @@ def init_chaoxing(common_config, tiku_config):
     query_delay = tiku_config.get("delay", 0)
     
     # 实例化超星API
-    chaoxing = Chaoxing(account=account, tiku=tiku, query_delay=query_delay)
+    chaoxing = Chaoxing(
+        account=account,
+        tiku=tiku,
+        query_delay=query_delay,
+        video_concurrency=common_config.get("video_jobs", Chaoxing.DEFAULT_VIDEO_CONCURRENCY),
+    )
     
     return chaoxing
 
@@ -285,18 +297,24 @@ class ChapterTask:
     point: dict[str, Any] = field(compare=False)
     result: ChapterResult = field(default=ChapterResult.PENDING, compare=False)
     tries: int = field(default=0, compare=False)
+    retry_after: float = field(default=0.0, compare=False)
 
 class JobProcessor:
     STOP_POINT = {"__stop__": True}
 
     def __init__(self, chaoxing: Chaoxing, course: dict[str, Any], tasks: list[ChapterTask], config: dict[str, Any]):
         if "jobs" not in config or not config["jobs"]:
-            config["jobs"] = 4
+            config["jobs"] = 12
         
         self.chaoxing = chaoxing
         self.course = course
         self.speed = config["speed"]
         self.max_tries = 5
+        # 章节未开启通常是"前面的章节还没刷完", 并发越高越容易撞到,
+        # 所以单独给一套更宽松的退避策略, 避免高并发时把未解锁章节误判为跳过。
+        self.max_notopen_tries = 12
+        self.notopen_base_wait = 15
+        self.notopen_max_wait = 180
         self.tasks = tasks
         self.failed_tasks: list[ChapterTask] = []
         self.task_queue: PriorityQueue[ChapterTask] = PriorityQueue()
@@ -374,7 +392,7 @@ class JobProcessor:
                         continue
 
                     task.tries += 1
-                    if task.tries >= self.max_tries:
+                    if task.tries >= self.max_notopen_tries:
                         logger.error(
                             "章节未开启: {} 可能由于上一章节的章节检测未完成, 也可能由于该章节因为时效已关闭，"
                             "请手动检查完成并提交再重试。或者在配置中配置(自动跳过关闭章节/开启题库并启用提交)"
@@ -382,7 +400,13 @@ class JobProcessor:
                         self.task_queue.task_done()
                         continue
 
-                    # self.wait_queue.put(task)
+                    # 指数退避: 15s, 30s, 60s, 120s, 之后固定 180s
+                    wait = min(self.notopen_max_wait, self.notopen_base_wait * (2 ** (task.tries - 1)))
+                    logger.info(
+                        "章节未开启: {} , {}s 后重试 ({}/{})",
+                        task.point["title"], wait, task.tries, self.max_notopen_tries,
+                    )
+                    task.retry_after = time.time() + wait
                     self.retry_queue.put(task)
 
                 case ChapterResult.ERROR:
@@ -394,6 +418,7 @@ class JobProcessor:
                         self.failed_tasks.append(task)
                         self.task_queue.task_done()
                         continue
+                    task.retry_after = time.time() + 1
                     self.retry_queue.put(task)
 
                 case _:
@@ -401,19 +426,45 @@ class JobProcessor:
                     self.failed_tasks.append(task)
                     self.task_queue.task_done()
 
+    def _requeue(self, task: ChapterTask) -> None:
+        self.task_queue.put(task)
+        # 任务从 task_queue 取出后没有 task_done 就进了 retry_queue,
+        # 重新放回会让 unfinished_tasks +1, 这里抵消掉, 保证 join() 的计数正确。
+        self.task_queue.task_done()
+
     @log_error
     def retry_thread(self):
+        # 等待中的任务: [到期时间, task], 支持按任务设置退避时间
+        pending: list[list[Any]] = []
         while True:
-            task = self.retry_queue.get()
+            now = time.time()
+            for item in [i for i in pending if i[0] <= now]:
+                pending.remove(item)
+                self._requeue(item[1])
+
+            if pending:
+                try:
+                    task = self.retry_queue.get(timeout=0.2)
+                except Empty:
+                    continue
+            else:
+                task = self.retry_queue.get()
+
             if self._is_stop_task(task):
+                if pending:
+                    # 还没到期的任务先放回队列, 稍后再收尾
+                    self.retry_queue.put(task)
+                    self.retry_queue.task_done()
+                    time.sleep(0.2)
+                    continue
                 self.retry_queue.task_done()
                 return
-            self.task_queue.put(task)
-            # task_done is not called when a task failed and needs to be retried so if is reinserted into the queue,
-            # the task num will increase by one and become more than the real task number
-            self.task_queue.task_done()
+
+            if task.retry_after > time.time():
+                pending.append([task.retry_after, task])
+            else:
+                self._requeue(task)
             self.retry_queue.task_done()
-            time.sleep(1) # TODO: Replace with a configurable wait time
 
 
 def process_chapter(chaoxing: Chaoxing, course:dict[str, Any], point:dict[str, Any], speed:float) -> ChapterResult:
